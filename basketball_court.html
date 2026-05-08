@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<title>Basketball Court Shooting Simulator</title>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+	<style>
+		body { margin: 0; background: #000; }
+		#info {
+			position: absolute; top: 10px; width: 100%; text-align: center;
+			color: #fff; font-family: Arial, sans-serif; font-size: 14px;
+			pointer-events: none; text-shadow: 1px 1px 2px #000;
+		}
+		#crosshair {
+			position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+			width: 20px; height: 20px; pointer-events: none;
+		}
+		#crosshair::before, #crosshair::after {
+			content: ''; position: absolute; background: rgba(255,255,255,0.8);
+		}
+		#crosshair::before { width: 2px; height: 100%; left: 50%; transform: translateX(-50%); }
+		#crosshair::after { height: 2px; width: 100%; top: 50%; transform: translateY(-50%); }
+		#score {
+			position: absolute; top: 50px; right: 20px; color: #fff;
+			font-family: Arial, sans-serif; font-size: 18px; text-shadow: 1px 1px 2px #000;
+		}
+		#powerbar {
+			position: absolute; bottom: 40px; left: 50%; transform: translateX(-50%);
+			width: 200px; height: 16px; background: rgba(0,0,0,0.6);
+			border: 2px solid rgba(255,255,255,0.4); border-radius: 8px;
+			overflow: hidden; display: none;
+		}
+		#powerbar-fill {
+			height: 100%; width: 0%; border-radius: 6px;
+			background: linear-gradient(90deg, #4caf50, #ffeb3b, #f44336);
+			transition: width 0.05s linear;
+		}
+		#powerbar-label {
+			position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+			display: flex; align-items: center; justify-content: center;
+			color: #fff; font-family: Arial, sans-serif; font-size: 10px;
+			font-weight: bold; text-shadow: 1px 1px 1px #000;
+		}
+	</style>
+</head>
+<body>
+	<div id="info">Click to start — MOUSE to aim, CLICK to shoot — WASD to move, SPACE to jump</div>
+	<div id="crosshair"></div>
+	<div id="score">Makes: <span id="makes">0</span> / <span id="attempts">0</span></div>
+	<div id="powerbar">
+		<div id="powerbar-fill"></div>
+		<div id="powerbar-label">POWER</div>
+	</div>
+
+	<script type="importmap">
+	{
+		"imports": {
+			"three": "https://cdn.jsdelivr.net/npm/three@0.184.0/build/three.module.js",
+			"three/addons/": "https://cdn.jsdelivr.net/npm/three@0.184.0/examples/jsm/"
+		}
+	}
+	</script>
+
+	<script type="module">
+		import * as THREE from 'three';
+		import Stats from 'three/addons/libs/stats.module.js';
+		import { Capsule } from 'three/addons/math/Capsule.js';
+
+		// --- Constants ---
+		const GRAVITY = 9.81;
+		const STEPS_PER_FRAME = 5;
+		const BALL_RADIUS = 0.12; // NBA ball ~24cm diameter
+		const NUM_BALLS = 20;
+		const HOOP_RADIUS = 0.2286; // 18 inches diameter / 2
+		const HOOP_HEIGHT = 3.048; // 10 feet
+		const BACKBOARD_WIDTH = 1.83;
+		const BACKBOARD_HEIGHT = 1.07;
+
+		// Half court dimensions (meters) - NBA half court is 14.325m x 15.24m
+		const COURT_LENGTH = 14.325;
+		const COURT_WIDTH = 15.24;
+
+		// --- Setup ---
+		const scene = new THREE.Scene();
+		scene.background = new THREE.Color( 0x1a1a2e );
+
+		const camera = new THREE.PerspectiveCamera( 70, window.innerWidth / window.innerHeight, 0.1, 100 );
+		camera.rotation.order = 'YXZ';
+
+		const renderer = new THREE.WebGLRenderer( { antialias: true } );
+		renderer.setPixelRatio( window.devicePixelRatio );
+		renderer.setSize( window.innerWidth, window.innerHeight );
+		renderer.shadowMap.enabled = true;
+		renderer.shadowMap.type = THREE.VSMShadowMap;
+		renderer.toneMapping = THREE.ACESFilmicToneMapping;
+		renderer.setAnimationLoop( animate );
+		document.body.appendChild( renderer.domElement );
+
+		const stats = new Stats();
+		stats.domElement.style.position = 'absolute';
+		stats.domElement.style.top = '0px';
+		document.body.appendChild( stats.domElement );
+
+		// --- Lighting ---
+		const ambient = new THREE.HemisphereLight( 0xffffff, 0x444444, 0.6 );
+		scene.add( ambient );
+
+		const spotLight1 = new THREE.DirectionalLight( 0xffffff, 2 );
+		spotLight1.position.set( 5, 15, 5 );
+		spotLight1.castShadow = true;
+		spotLight1.shadow.camera.near = 0.1;
+		spotLight1.shadow.camera.far = 50;
+		spotLight1.shadow.camera.right = 20;
+		spotLight1.shadow.camera.left = -20;
+		spotLight1.shadow.camera.top = 20;
+		spotLight1.shadow.camera.bottom = -20;
+		spotLight1.shadow.mapSize.width = 2048;
+		spotLight1.shadow.mapSize.height = 2048;
+		spotLight1.shadow.bias = -0.0001;
+		scene.add( spotLight1 );
+
+		const spotLight2 = new THREE.DirectionalLight( 0xffffff, 1 );
+		spotLight2.position.set( -5, 12, -5 );
+		scene.add( spotLight2 );
+
+		// --- Collision Bounds ---
+		const FLOOR_Y = 0;
+		const WALL_MIN_X = -( COURT_WIDTH / 2 + 0.8 );
+		const WALL_MAX_X = COURT_WIDTH / 2 + 0.8;
+		const WALL_MIN_Z = -0.9;
+		const WALL_MAX_Z = COURT_LENGTH + 0.9;
+
+		// --- Court Floor ---
+		function createCourt() {
+			// Main floor
+			const floorGeo = new THREE.BoxGeometry( COURT_WIDTH + 2, 0.2, COURT_LENGTH + 2 );
+			const floorMat = new THREE.MeshStandardMaterial( { color: 0xc8894f, roughness: 0.8 } );
+			const floor = new THREE.Mesh( floorGeo, floorMat );
+			floor.position.y = -0.1;
+			floor.receiveShadow = true;
+			scene.add( floor );
+
+			// Court lines
+			const lineMat = new THREE.MeshBasicMaterial( { color: 0xffffff } );
+			const lineThickness = 0.05;
+			const lineHeight = 0.01;
+
+			function addLine( x, z, w, d ) {
+				const geo = new THREE.BoxGeometry( w, lineHeight, d );
+				const line = new THREE.Mesh( geo, lineMat );
+				line.position.set( x, lineHeight / 2, z );
+				scene.add( line );
+			}
+
+			// Half court boundary
+			const hw = COURT_WIDTH / 2;
+			const hl = COURT_LENGTH;
+
+			// Sidelines
+			addLine( 0, 0, COURT_WIDTH, lineThickness ); // baseline
+			addLine( 0, hl, COURT_WIDTH, lineThickness ); // half court line
+			addLine( -hw, hl / 2, lineThickness, hl ); // left sideline
+			addLine( hw, hl / 2, lineThickness, hl ); // right sideline
+
+			// Free throw lane (paint) - 4.88m (16ft) wide, 5.79m (19ft) deep
+			const laneWidth = 4.88;
+			const laneDepth = 5.79;
+			addLine( -laneWidth / 2, laneDepth / 2, lineThickness, laneDepth ); // left
+			addLine( laneWidth / 2, laneDepth / 2, lineThickness, laneDepth ); // right
+			addLine( 0, laneDepth, laneWidth, lineThickness ); // free throw line
+
+			// Lane hash marks (block marks) - 4 on each side
+			const hashWidth = 0.15;
+			const hashPositions = [ 2.13, 2.74, 3.35, 3.96 ]; // from baseline
+			for ( const hz of hashPositions ) {
+				addLine( -laneWidth / 2 - hashWidth / 2, hz, hashWidth, lineThickness );
+				addLine( laneWidth / 2 + hashWidth / 2, hz, hashWidth, lineThickness );
+			}
+
+			// Free throw circle (top half - solid)
+			const ftCircleRadius = 1.83;
+			const ftCircleGeo = new THREE.RingGeometry( ftCircleRadius - 0.025, ftCircleRadius + 0.025, 32, 1, 0, Math.PI );
+			const ftCircle = new THREE.Mesh( ftCircleGeo, lineMat );
+			ftCircle.rotation.x = -Math.PI / 2;
+			ftCircle.rotation.z = Math.PI / 2;
+			ftCircle.position.set( 0, lineHeight, laneDepth );
+			scene.add( ftCircle );
+
+			// Free throw circle (bottom half - dashed via segments)
+			const dashCount = 8;
+			const dashAngle = Math.PI / dashCount * 0.7;
+			for ( let i = 0; i < dashCount; i++ ) {
+				const startA = Math.PI + ( i / dashCount ) * Math.PI;
+				const dGeo = new THREE.RingGeometry( ftCircleRadius - 0.025, ftCircleRadius + 0.025, 8, 1, startA, dashAngle );
+				const dash = new THREE.Mesh( dGeo, lineMat );
+				dash.rotation.x = -Math.PI / 2;
+				dash.rotation.z = Math.PI / 2;
+				dash.position.set( 0, lineHeight, laneDepth );
+				scene.add( dash );
+			}
+
+			// 3-point line - NBA: 7.24m arc from hoop center, corners 0.914m from sideline
+			const threePointRadius = 7.24;
+			const cornerDist = hw - 0.914; // 6.706m from center
+			const cornerLength = 4.37; // straight section from baseline (14'4")
+			// Corner lines
+			addLine( -cornerDist, cornerLength / 2, lineThickness, cornerLength );
+			addLine( cornerDist, cornerLength / 2, lineThickness, cornerLength );
+			// Arc (from where corners end to the other side)
+			const arcAngle = Math.acos( cornerDist / threePointRadius );
+			const arcGeo = new THREE.RingGeometry( threePointRadius - 0.025, threePointRadius + 0.025, 64, 1, arcAngle, Math.PI - 2 * arcAngle );
+			const arc = new THREE.Mesh( arcGeo, lineMat );
+			arc.rotation.x = -Math.PI / 2;
+			arc.rotation.z = Math.PI / 2;
+			arc.position.set( 0, lineHeight, 1.575 ); // centered on hoop
+			scene.add( arc );
+
+			// Center court half circle (1.83m radius)
+			const centerCircleGeo = new THREE.RingGeometry( 1.83 - 0.025, 1.83 + 0.025, 32, 1, 0, Math.PI );
+			const centerCircle = new THREE.Mesh( centerCircleGeo, lineMat );
+			centerCircle.rotation.x = -Math.PI / 2;
+			centerCircle.rotation.z = -Math.PI / 2;
+			centerCircle.position.set( 0, lineHeight, hl );
+			scene.add( centerCircle );
+
+			// Restricted area (no-charge) arc - 1.22m (4ft) radius from hoop center
+			const restrictedGeo = new THREE.RingGeometry( 1.22 - 0.025, 1.22 + 0.025, 24, 1, 0, Math.PI );
+			const restricted = new THREE.Mesh( restrictedGeo, lineMat );
+			restricted.rotation.x = -Math.PI / 2;
+			restricted.rotation.z = Math.PI / 2;
+			restricted.position.set( 0, lineHeight, 1.575 );
+			scene.add( restricted );
+			// Restricted area straight lines connecting to baseline
+			addLine( -1.22, 1.575 / 2, lineThickness, 1.575 );
+			addLine( 1.22, 1.575 / 2, lineThickness, 1.575 );
+
+			// Walls (invisible collision boundaries)
+			const wallMat = new THREE.MeshStandardMaterial( { color: 0x333344, roughness: 0.9 } );
+			const wallHeight = 4;
+
+			function addWall( x, z, w, d ) {
+				const geo = new THREE.BoxGeometry( w, wallHeight, d );
+				const wall = new THREE.Mesh( geo, wallMat );
+				wall.position.set( x, wallHeight / 2, z );
+				wall.receiveShadow = true;
+				scene.add( wall );
+			}
+
+			// Back wall (behind hoop)
+			addWall( 0, -1.2, COURT_WIDTH + 2, 0.3 );
+			// Side walls
+			addWall( -hw - 1.1, hl / 2, 0.3, hl + 3 );
+			addWall( hw + 1.1, hl / 2, 0.3, hl + 3 );
+			// Far wall
+			addWall( 0, hl + 1.2, COURT_WIDTH + 2, 0.3 );
+		}
+
+		// --- Hoop & Backboard ---
+		function createHoop() {
+			// Backboard
+			const bbGeo = new THREE.BoxGeometry( BACKBOARD_WIDTH, BACKBOARD_HEIGHT, 0.05 );
+			const bbMat = new THREE.MeshStandardMaterial( { color: 0xffffff, transparent: true, opacity: 0.6, roughness: 0.2 } );
+			const backboard = new THREE.Mesh( bbGeo, bbMat );
+			backboard.position.set( 0, HOOP_HEIGHT + BACKBOARD_HEIGHT / 2 - 0.15, 1.2 );
+			backboard.castShadow = true;
+			scene.add( backboard );
+
+			// Backboard outline
+			const outlineGeo = new THREE.EdgesGeometry( bbGeo );
+			const outlineMat = new THREE.LineBasicMaterial( { color: 0xff6600 } );
+			const outline = new THREE.LineSegments( outlineGeo, outlineMat );
+			outline.position.copy( backboard.position );
+			scene.add( outline );
+
+			// Shot square on backboard
+			const squareGeo = new THREE.EdgesGeometry( new THREE.BoxGeometry( 0.61, 0.46, 0.001 ) );
+			const square = new THREE.LineSegments( squareGeo, new THREE.LineBasicMaterial( { color: 0xff6600 } ) );
+			square.position.set( 0, HOOP_HEIGHT + 0.15, 1.17 );
+			scene.add( square );
+
+			// Rim (torus)
+			const rimGeo = new THREE.TorusGeometry( HOOP_RADIUS, 0.015, 8, 24 );
+			const rimMat = new THREE.MeshStandardMaterial( { color: 0xff4400, metalness: 0.8, roughness: 0.3 } );
+			const rim = new THREE.Mesh( rimGeo, rimMat );
+			rim.rotation.x = Math.PI / 2;
+			rim.position.set( 0, HOOP_HEIGHT, 1.575 );
+			rim.castShadow = true;
+			scene.add( rim );
+
+			// Rim connector (short bracket from backboard to rim back edge)
+			const connGeo = new THREE.CylinderGeometry( 0.015, 0.015, 0.15, 8 );
+			const conn = new THREE.Mesh( connGeo, rimMat );
+			conn.rotation.x = Math.PI / 2;
+			conn.position.set( 0, HOOP_HEIGHT, 1.27 );
+			scene.add( conn );
+
+			// Net (simplified cone)
+			const netGeo = new THREE.CylinderGeometry( HOOP_RADIUS * 0.9, HOOP_RADIUS * 0.4, 0.45, 12, 4, true );
+			const netMat = new THREE.MeshBasicMaterial( { color: 0xffffff, wireframe: true, transparent: true, opacity: 0.6 } );
+			const net = new THREE.Mesh( netGeo, netMat );
+			net.position.set( 0, HOOP_HEIGHT - 0.25, 1.575 );
+			scene.add( net );
+
+			// Pole (behind backboard)
+			const poleGeo = new THREE.CylinderGeometry( 0.08, 0.08, HOOP_HEIGHT + 0.5, 8 );
+			const poleMat = new THREE.MeshStandardMaterial( { color: 0x666666, metalness: 0.6 } );
+			const pole = new THREE.Mesh( poleGeo, poleMat );
+			pole.position.set( 0, ( HOOP_HEIGHT + 0.5 ) / 2 - 0.1, 0.95 );
+			pole.castShadow = true;
+			scene.add( pole );
+
+			// Pole arm (horizontal, connects pole top to backboard back)
+			const armGeo = new THREE.CylinderGeometry( 0.04, 0.04, 0.3, 8 );
+			const arm = new THREE.Mesh( armGeo, poleMat );
+			arm.rotation.x = Math.PI / 2;
+			arm.position.set( 0, HOOP_HEIGHT + BACKBOARD_HEIGHT / 2 - 0.15, 1.05 );
+			scene.add( arm );
+		}
+
+		// --- Basketballs ---
+		const ballGeo = new THREE.IcosahedronGeometry( BALL_RADIUS, 3 );
+		const ballMat = new THREE.MeshStandardMaterial( { color: 0xe87121, roughness: 0.7 } );
+
+		const balls = [];
+		let ballIdx = 0;
+
+		for ( let i = 0; i < NUM_BALLS; i++ ) {
+			const mesh = new THREE.Mesh( ballGeo, ballMat );
+			mesh.castShadow = true;
+			scene.add( mesh );
+			balls.push( {
+				mesh,
+				collider: new THREE.Sphere( new THREE.Vector3( 0, -50, 0 ), BALL_RADIUS ),
+				velocity: new THREE.Vector3(),
+				scored: false
+			} );
+		}
+
+		// --- Player ---
+		const playerCollider = new Capsule( new THREE.Vector3( 0, 0.35, 10 ), new THREE.Vector3( 0, 1.7, 10 ), 0.35 );
+		const playerVelocity = new THREE.Vector3();
+		const playerDirection = new THREE.Vector3();
+		let playerOnFloor = false;
+		let mouseTime = 0;
+
+		const keyStates = {};
+		const vec1 = new THREE.Vector3();
+		const vec2 = new THREE.Vector3();
+		const vec3 = new THREE.Vector3();
+
+		// --- Score ---
+		let makes = 0, attempts = 0;
+		let mouseHeld = false;
+		const powerBarEl = document.getElementById( 'powerbar' );
+		const powerFillEl = document.getElementById( 'powerbar-fill' );
+
+		// --- Input ---
+		document.addEventListener( 'keydown', e => { keyStates[ e.code ] = true; } );
+		document.addEventListener( 'keyup', e => { keyStates[ e.code ] = false; } );
+
+		document.addEventListener( 'mousedown', () => {
+			document.body.requestPointerLock();
+			mouseTime = performance.now();
+			mouseHeld = true;
+			powerBarEl.style.display = 'block';
+		} );
+
+		document.addEventListener( 'mouseup', () => {
+			mouseHeld = false;
+			powerBarEl.style.display = 'none';
+			powerFillEl.style.width = '0%';
+			if ( document.pointerLockElement !== null ) shootBall();
+		} );
+
+		document.addEventListener( 'mousemove', e => {
+			if ( document.pointerLockElement === document.body ) {
+				camera.rotation.y -= e.movementX / 500;
+				camera.rotation.x -= e.movementY / 500;
+			}
+		} );
+
+		window.addEventListener( 'resize', () => {
+			camera.aspect = window.innerWidth / window.innerHeight;
+			camera.updateProjectionMatrix();
+			renderer.setSize( window.innerWidth, window.innerHeight );
+		} );
+
+		// --- Shoot Ball (aim-based trajectory) ---
+		function shootBall() {
+			const ball = balls[ ballIdx ];
+			ball.scored = false;
+
+			camera.getWorldDirection( playerDirection );
+
+			// Position ball in front of player (above head for shot release)
+			ball.collider.center.copy( playerCollider.end ).add( new THREE.Vector3( 0, 0.3, 0 ) );
+			ball.collider.center.addScaledVector( playerDirection, 0.5 );
+
+			// Power from hold time: 0-1 second maps to speed 7-15 m/s
+			const holdTime = ( performance.now() - mouseTime ) / 1000;
+			const power = Math.min( holdTime / 1.0, 1.0 ); // 0 to 1 over 1 second
+			const speed = 7 + power * 8; // 7 to 15 m/s
+
+			// Launch in camera aim direction but add upward arc component
+			const aimDir = playerDirection.clone();
+			// When jumping (higher up), reduce arc boost so aiming straight works naturally
+			const playerHeight = playerCollider.end.y;
+			const heightFactor = Math.max( 0.4, 1.0 - ( playerHeight - 1.7 ) * 0.6 );
+			const arcBoost = ( 0.7 + power * 0.2 ) * heightFactor;
+			aimDir.y += arcBoost;
+			aimDir.normalize();
+
+			ball.velocity.copy( aimDir ).multiplyScalar( speed );
+
+			attempts++;
+			document.getElementById( 'attempts' ).textContent = attempts;
+
+			ballIdx = ( ballIdx + 1 ) % balls.length;
+		}
+
+		// --- Scoring Detection ---
+		function checkScore( ball ) {
+			if ( ball.scored ) return;
+			const pos = ball.collider.center;
+			const hoopCenter = new THREE.Vector3( 0, HOOP_HEIGHT, 1.575 );
+
+			// Ball must be descending and near hoop height
+			if ( ball.velocity.y < 0 ) {
+				const horizDist = Math.sqrt(
+					( pos.x - hoopCenter.x ) ** 2 + ( pos.z - hoopCenter.z ) ** 2
+				);
+				const vertDist = Math.abs( pos.y - hoopCenter.y );
+
+				if ( horizDist < HOOP_RADIUS && vertDist < 0.2 ) {
+					ball.scored = true;
+					makes++;
+					document.getElementById( 'makes' ).textContent = makes;
+				}
+			}
+		}
+
+		// --- Physics ---
+		function playerCollisions() {
+			playerOnFloor = false;
+
+			// Floor collision
+			if ( playerCollider.start.y < FLOOR_Y + playerCollider.radius ) {
+				playerOnFloor = true;
+				playerCollider.start.y = FLOOR_Y + playerCollider.radius;
+				playerCollider.end.y = playerCollider.start.y + 1.35;
+				if ( playerVelocity.y < 0 ) playerVelocity.y = 0;
+			}
+
+			// Wall collisions
+			const r = playerCollider.radius;
+			if ( playerCollider.start.x < WALL_MIN_X + r ) {
+				playerCollider.start.x = WALL_MIN_X + r;
+				playerCollider.end.x = playerCollider.start.x;
+				if ( playerVelocity.x < 0 ) playerVelocity.x = 0;
+			}
+			if ( playerCollider.start.x > WALL_MAX_X - r ) {
+				playerCollider.start.x = WALL_MAX_X - r;
+				playerCollider.end.x = playerCollider.start.x;
+				if ( playerVelocity.x > 0 ) playerVelocity.x = 0;
+			}
+			if ( playerCollider.start.z < WALL_MIN_Z + r ) {
+				playerCollider.start.z = WALL_MIN_Z + r;
+				playerCollider.end.z = playerCollider.start.z;
+				if ( playerVelocity.z < 0 ) playerVelocity.z = 0;
+			}
+			if ( playerCollider.start.z > WALL_MAX_Z - r ) {
+				playerCollider.start.z = WALL_MAX_Z - r;
+				playerCollider.end.z = playerCollider.start.z;
+				if ( playerVelocity.z > 0 ) playerVelocity.z = 0;
+			}
+		}
+
+		function updatePlayer( dt ) {
+			let damping = Math.exp( -4 * dt ) - 1;
+			if ( !playerOnFloor ) {
+				playerVelocity.y -= GRAVITY * dt;
+				damping *= 0.1;
+			}
+			playerVelocity.addScaledVector( playerVelocity, damping );
+			playerCollider.translate( playerVelocity.clone().multiplyScalar( dt ) );
+			playerCollisions();
+			camera.position.copy( playerCollider.end );
+		}
+
+		function updateBalls( dt ) {
+			for ( const ball of balls ) {
+				ball.collider.center.addScaledVector( ball.velocity, dt );
+
+				// Gravity
+				ball.velocity.y -= GRAVITY * dt;
+
+				// Floor bounce
+				if ( ball.collider.center.y < BALL_RADIUS ) {
+					ball.collider.center.y = BALL_RADIUS;
+					ball.velocity.y = -ball.velocity.y * 0.6;
+					ball.velocity.x *= 0.85;
+					ball.velocity.z *= 0.85;
+				}
+
+				// Wall bounces
+				if ( ball.collider.center.x < WALL_MIN_X + BALL_RADIUS ) {
+					ball.collider.center.x = WALL_MIN_X + BALL_RADIUS;
+					ball.velocity.x = -ball.velocity.x * 0.5;
+				}
+				if ( ball.collider.center.x > WALL_MAX_X - BALL_RADIUS ) {
+					ball.collider.center.x = WALL_MAX_X - BALL_RADIUS;
+					ball.velocity.x = -ball.velocity.x * 0.5;
+				}
+				if ( ball.collider.center.z < WALL_MIN_Z + BALL_RADIUS ) {
+					ball.collider.center.z = WALL_MIN_Z + BALL_RADIUS;
+					ball.velocity.z = -ball.velocity.z * 0.5;
+				}
+				if ( ball.collider.center.z > WALL_MAX_Z - BALL_RADIUS ) {
+					ball.collider.center.z = WALL_MAX_Z - BALL_RADIUS;
+					ball.velocity.z = -ball.velocity.z * 0.5;
+				}
+
+				// Backboard collision - angle-preserving reflection
+				const bbZ = 1.2;
+				const bbHalfW = BACKBOARD_WIDTH / 2;
+				const bbBottom = HOOP_HEIGHT - 0.15;
+				const bbTop = HOOP_HEIGHT - 0.15 + BACKBOARD_HEIGHT;
+				const pos = ball.collider.center;
+
+				if ( pos.z < bbZ + BALL_RADIUS + 0.03 && pos.z > bbZ - 0.08 &&
+					 Math.abs( pos.x ) < bbHalfW &&
+					 pos.y > bbBottom && pos.y < bbTop ) {
+
+					if ( ball.velocity.z < 0 ) {
+						// Reflect off front face: preserve x/y velocity, flip z
+						pos.z = bbZ + BALL_RADIUS + 0.03;
+						const restitution = 0.7;
+						ball.velocity.z = -ball.velocity.z * restitution;
+						// Slight damping on other axes (friction)
+						ball.velocity.x *= 0.92;
+						ball.velocity.y *= 0.92;
+					}
+				}
+
+				// Rim collision (torus approximation)
+				const rimCenter = new THREE.Vector3( 0, HOOP_HEIGHT, 1.575 );
+				const toBall = vec1.copy( ball.collider.center ).sub( rimCenter );
+				toBall.y = 0;
+				const distToRimCenter = toBall.length();
+				const rimTubeRadius = 0.015 + BALL_RADIUS;
+
+				if ( Math.abs( ball.collider.center.y - HOOP_HEIGHT ) < rimTubeRadius ) {
+					const distToRim = Math.abs( distToRimCenter - HOOP_RADIUS );
+					if ( distToRim < rimTubeRadius ) {
+						// Push ball away from rim
+						const normal = toBall.normalize();
+						if ( distToRimCenter < HOOP_RADIUS ) normal.negate();
+						const dot = normal.dot( ball.velocity );
+						if ( dot < 0 ) {
+							ball.velocity.addScaledVector( normal, -dot * 1.5 );
+							ball.velocity.multiplyScalar( 0.6 );
+						}
+					}
+				}
+
+				checkScore( ball );
+
+				// Air resistance
+				const airDamping = Math.exp( -0.5 * dt ) - 1;
+				ball.velocity.addScaledVector( ball.velocity, airDamping );
+
+				ball.mesh.position.copy( ball.collider.center );
+				// Spin visual
+				ball.mesh.rotation.x += ball.velocity.z * dt * 3;
+				ball.mesh.rotation.z -= ball.velocity.x * dt * 3;
+			}
+		}
+
+		function getForwardVector() {
+			camera.getWorldDirection( playerDirection );
+			playerDirection.y = 0;
+			playerDirection.normalize();
+			return playerDirection;
+		}
+
+		function getSideVector() {
+			camera.getWorldDirection( playerDirection );
+			playerDirection.y = 0;
+			playerDirection.normalize();
+			playerDirection.cross( camera.up );
+			return playerDirection;
+		}
+
+		function controls( dt ) {
+			const speed = dt * ( playerOnFloor ? 25 : 8 );
+			if ( keyStates[ 'KeyW' ] ) playerVelocity.add( getForwardVector().multiplyScalar( speed ) );
+			if ( keyStates[ 'KeyS' ] ) playerVelocity.add( getForwardVector().multiplyScalar( -speed ) );
+			if ( keyStates[ 'KeyA' ] ) playerVelocity.add( getSideVector().multiplyScalar( -speed ) );
+			if ( keyStates[ 'KeyD' ] ) playerVelocity.add( getSideVector().multiplyScalar( speed ) );
+			if ( playerOnFloor && keyStates[ 'Space' ] ) playerVelocity.y = 4;
+		}
+
+		function teleportIfOob() {
+			if ( camera.position.y <= -10 ) {
+				playerCollider.start.set( 0, 0.35, 10 );
+				playerCollider.end.set( 0, 1.7, 10 );
+				playerVelocity.set( 0, 0, 0 );
+				camera.position.copy( playerCollider.end );
+				camera.rotation.set( 0, 0, 0 );
+			}
+		}
+
+		// --- Build Scene ---
+		createCourt();
+		createHoop();
+
+		// --- Animation Loop ---
+		const clock = new THREE.Clock();
+
+		function animate() {
+			const delta = Math.min( 0.05, clock.getDelta() ) / STEPS_PER_FRAME;
+
+			for ( let i = 0; i < STEPS_PER_FRAME; i++ ) {
+				controls( delta );
+				updatePlayer( delta );
+				updateBalls( delta );
+				teleportIfOob();
+			}
+
+			renderer.render( scene, camera );
+			stats.update();
+
+			// Update power bar
+			if ( mouseHeld ) {
+				const power = Math.min( ( performance.now() - mouseTime ) / 1000, 1.0 );
+				powerFillEl.style.width = ( power * 100 ) + '%';
+			}
+		}
+	</script>
+</body>
+</html>
